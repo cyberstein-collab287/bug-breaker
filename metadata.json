@@ -1,6 +1,5 @@
 {
   "name": "Bug Breaker",
   "description": "A modern neon arcade game inspired by Breakout where players smash bricks representing HTML, CSS, JavaScript, broken link, and security bugs.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "requestFramePermissions": []
 }
