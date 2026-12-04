@@ -15,7 +15,32 @@ import {
 import { arcadeAudio } from '../game/audio';
 import { BUG_CATEGORIES, DIFFICULTY_CONFIGS, getLevelConfig, LEVEL_DEFINITIONS } from '../game/bugs';
 import { ARENA_HEIGHT, ARENA_WIDTH, buildLevelBricks } from '../game/levelBuilder';
-import { Brick, BugCategory, Difficulty, GameState, HighScoreEntry } from '../game/types';
+import {
+  createDarkWebBoss,
+  DARK_WEB_CORE_DAMAGE,
+  drawDarkWebBoss,
+  getDarkWebCoreBox,
+  getDarkWebPhase,
+  getDarkWebShieldActive,
+  spawnDarkWebDefeatDebris,
+} from '../game/darkWebBoss';
+import {
+  createMegaGlitchBoss,
+  drawMegaGlitchBoss,
+  getBossHitboxes,
+  getBossPhaseForHp,
+  spawnBossDefeatDebris,
+} from '../game/megaGlitch';
+import {
+  Brick,
+  BugCategory,
+  DarkWebAttackType,
+  DarkWebBoss,
+  Difficulty,
+  GameState,
+  HighScoreEntry,
+  MegaGlitchBoss,
+} from '../game/types';
 
 interface Particle {
   x: number;
@@ -83,6 +108,7 @@ interface GameArenaProps {
 }
 
 const INITIAL_LIVES = 3;
+const STAGE_5_BONUS_LIVES = 2;
 const POINTS_PER_BRICK = 10;
 const BALL_RADIUS = 8;
 const PADDLE_HEIGHT = 14;
@@ -106,12 +132,21 @@ export const GameArena: React.FC<GameArenaProps> = ({
   const [gameState, setGameState] = useState<GameState>('PLAYING');
   const [score, setScore] = useState(0);
   const [lives, setLives] = useState(INITIAL_LIVES);
+  const [maxLives, setMaxLives] = useState(INITIAL_LIVES);
   const [level, setLevel] = useState(selectedStartLevel);
   const [bugsRemaining, setBugsRemaining] = useState(0);
   const [bugsDestroyed, setBugsDestroyed] = useState(0);
   const [activeBalls, setActiveBalls] = useState(1);
   const [expandTimeLeft, setExpandTimeLeft] = useState(0);
   const [explosionTimeLeft, setExplosionTimeLeft] = useState(0);
+  const [bossActive, setBossActive] = useState(false);
+  const [bossName, setBossName] = useState('');
+  const [bossHp, setBossHp] = useState(0);
+  const [bossMaxHp, setBossMaxHp] = useState(16);
+  const [bossPhaseLabel, setBossPhaseLabel] = useState('');
+  const [bossTone, setBossTone] = useState<'cyan' | 'orange' | 'rose' | 'purple'>('cyan');
+  const [bossShieldNodes, setBossShieldNodes] = useState<number | null>(null);
+  const [bossBannerVisible, setBossBannerVisible] = useState(false);
   const [heartLostAiming, setHeartLostAiming] = useState(false);
   const [ballWaitingLaunch, setBallWaitingLaunch] = useState(true);
   const [muted, setMuted] = useState(false);
@@ -127,9 +162,11 @@ export const GameArena: React.FC<GameArenaProps> = ({
 
   const simRef = useRef({
     state: 'PLAYING' as GameState,
+    difficulty: difficulty as Difficulty,
     level: selectedStartLevel,
     score: 0,
     lives: INITIAL_LIVES,
+    maxLives: INITIAL_LIVES,
     bugsDestroyed: 0,
     combo: 0,
     paddleX: ARENA_WIDTH / 2 - 66,
@@ -156,6 +193,13 @@ export const GameArena: React.FC<GameArenaProps> = ({
     floatingTexts: [] as FloatingText[],
     teleportBeams: [] as TeleportBeam[],
     domExplosions: [] as DomExplosion[],
+    boss: null as MegaGlitchBoss | null,
+    stage3BossSpawned: false,
+    stage3BossBannerTimer: 0,
+    darkWebBoss: null as DarkWebBoss | null,
+    stage5BossSpawned: false,
+    stage5BossBannerTimer: 0,
+    initialBrickCount: 0,
     aimAngle: 0,
     heartLostAiming: false,
     shakeTime: 0,
@@ -189,6 +233,7 @@ export const GameArena: React.FC<GameArenaProps> = ({
     const sim = simRef.current;
     setScore(sim.score);
     setLives(sim.lives);
+    setMaxLives(sim.maxLives);
     setLevel(sim.level);
     setBugsDestroyed(sim.bugsDestroyed);
     setActiveBalls(sim.balls.length);
@@ -198,6 +243,42 @@ export const GameArena: React.FC<GameArenaProps> = ({
     setBallWaitingLaunch(sim.balls.some((b) => b.attached));
     setBugsRemaining(sim.bricks.filter((b) => b.alive).length);
     setCategoryCounts({ ...sim.categoryCounts });
+    if (sim.darkWebBoss) {
+      const dw = sim.darkWebBoss;
+      const aliveNodes = dw.nodes.filter((n) => n.hp > 0).length;
+      setBossActive(true);
+      setBossName(dw.name);
+      setBossHp(dw.hp);
+      setBossMaxHp(dw.maxHp);
+      setBossPhaseLabel(dw.phase);
+      setBossTone(
+        dw.phase === 'System Overload'
+          ? 'rose'
+          : dw.phase === 'Corrupted Core'
+          ? 'orange'
+          : 'purple'
+      );
+      setBossShieldNodes(aliveNodes);
+    } else if (sim.boss) {
+      setBossActive(true);
+      setBossName(sim.boss.name);
+      setBossHp(sim.boss.hp);
+      setBossMaxHp(sim.boss.maxHp);
+      setBossPhaseLabel(`${sim.boss.phase} PHASE`);
+      setBossTone(
+        sim.boss.phase === 'CRITICAL'
+          ? 'rose'
+          : sim.boss.phase === 'ANGRY'
+          ? 'orange'
+          : 'cyan'
+      );
+      setBossShieldNodes(null);
+    } else {
+      setBossActive(false);
+      setBossName('');
+      setBossHp(0);
+      setBossShieldNodes(null);
+    }
   }, []);
 
   const setupLevel = useCallback(
@@ -208,6 +289,7 @@ export const GameArena: React.FC<GameArenaProps> = ({
       const scaledPaddle = Math.max(76, cfg.paddleWidth + diffCfg.paddleWidthDelta);
       const scaledSpeed = Math.round(cfg.ballSpeed * diffCfg.speedMultiplier);
 
+      sim.difficulty = difficulty;
       sim.level = targetLevel;
       sim.basePaddleWidth = scaledPaddle;
       sim.paddleWidth = scaledPaddle;
@@ -215,10 +297,21 @@ export const GameArena: React.FC<GameArenaProps> = ({
       sim.paddleX = (ARENA_WIDTH - scaledPaddle) / 2;
       sim.baseBallSpeed = scaledSpeed;
       sim.bricks = buildLevelBricks(targetLevel, diffCfg.extraArmoredChance);
+      sim.initialBrickCount = sim.bricks.length;
       sim.particles = [];
       sim.floatingTexts = [];
       sim.teleportBeams = [];
       sim.domExplosions = [];
+      sim.boss = null;
+      sim.stage3BossSpawned = false;
+      sim.stage3BossBannerTimer = 0;
+      sim.darkWebBoss = null;
+      sim.stage5BossSpawned = false;
+      sim.stage5BossBannerTimer = 0;
+      setBossActive(false);
+      setBossName('');
+      setBossShieldNodes(null);
+      setBossBannerVisible(false);
       sim.aimAngle = 0;
       sim.heartLostAiming = false;
       setHeartLostAiming(false);
@@ -226,10 +319,27 @@ export const GameArena: React.FC<GameArenaProps> = ({
 
       if (!keepScoreAndLives) {
         sim.score = 0;
-        sim.lives = INITIAL_LIVES;
+        sim.maxLives =
+          targetLevel === 5 ? INITIAL_LIVES + STAGE_5_BONUS_LIVES : INITIAL_LIVES;
+        sim.lives = sim.maxLives;
         sim.bugsDestroyed = 0;
         sim.categoryCounts = { html: 0, css: 0, js: 0, link: 0, security: 0 };
         setScoreSaved(false);
+      } else if (targetLevel === 5) {
+        sim.maxLives = INITIAL_LIVES + STAGE_5_BONUS_LIVES;
+        sim.lives = Math.min(sim.maxLives, sim.lives + STAGE_5_BONUS_LIVES);
+      } else {
+        sim.maxLives = Math.max(INITIAL_LIVES, sim.lives);
+      }
+
+      if (targetLevel === 5) {
+        sim.floatingTexts.push({
+          x: ARENA_WIDTH / 2,
+          y: ARENA_HEIGHT - 96,
+          text: '+2 BONUS LIVES FOR STAGE 5!',
+          color: '#FB7185',
+          alpha: 1,
+        });
       }
 
       sim.balls = [
@@ -461,6 +571,91 @@ export const GameArena: React.FC<GameArenaProps> = ({
       });
     };
 
+    const triggerStage5DarkWebIfReady = (): boolean => {
+      const sim = simRef.current;
+      if (sim.level !== 5 || sim.stage5BossSpawned || sim.darkWebBoss) {
+        return false;
+      }
+      const aliveBricks = sim.bricks.filter((b) => b.alive);
+      if (aliveBricks.length > Math.floor(sim.initialBrickCount / 2)) {
+        return false;
+      }
+
+      sim.stage5BossSpawned = true;
+      sim.darkWebBoss = createDarkWebBoss(ARENA_WIDTH, sim.difficulty);
+      sim.stage5BossBannerTimer = 3.0;
+      sim.domExplosions = [];
+      setExplosionTimeLeft(0);
+
+      for (const brick of aliveBricks) {
+        brick.alive = false;
+        const cx = brick.x + brick.width / 2;
+        const cy = brick.y + brick.height / 2;
+        const sparkCount = prefersReducedMotion.current ? 2 : 6;
+        for (let i = 0; i < sparkCount; i++) {
+          const ang = (Math.PI * 2 * i) / sparkCount + Math.random() * 0.5;
+          const spd = 60 + Math.random() * 140;
+          sim.particles.push({
+            x: cx,
+            y: cy,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            radius: 2.2,
+            color: i % 2 === 0 ? '#A855F7' : '#F43F5E',
+            alpha: 1,
+            decay: 1.9,
+          });
+        }
+      }
+
+      for (const ball of sim.balls) {
+        if (!ball.attached && ball.y < 276) {
+          ball.y = 282;
+          ball.vy = Math.abs(ball.vy) || ball.speed * 0.72;
+        }
+      }
+
+      if (!prefersReducedMotion.current) {
+        sim.shakeTime = 0.4;
+        sim.shakeMagnitude = 7.5;
+      }
+
+      setBossBannerVisible(true);
+      arcadeAudio.playBossSpawn();
+      syncHudFromSim();
+      return true;
+    };
+
+    const triggerStageClearOrBoss = () => {
+      const sim = simRef.current;
+      if (sim.level === 3 && !sim.stage3BossSpawned && !sim.boss) {
+        sim.stage3BossSpawned = true;
+        sim.boss = createMegaGlitchBoss(ARENA_WIDTH, sim.difficulty);
+        sim.stage3BossBannerTimer = 2.4;
+        sim.domExplosions = [];
+        setExplosionTimeLeft(0);
+        setBossBannerVisible(true);
+        arcadeAudio.playBossSpawn();
+        syncHudFromSim();
+
+        for (const ball of sim.balls) {
+          if (!ball.attached && ball.y < 215) {
+            ball.y = 220;
+            ball.vy = Math.abs(ball.vy) || ball.speed * 0.7;
+          }
+        }
+        return;
+      }
+
+      if (sim.level === 5 && sim.darkWebBoss) {
+        return;
+      }
+
+      sim.state = 'LEVEL_COMPLETE';
+      setGameState('LEVEL_COMPLETE');
+      arcadeAudio.playLevelComplete();
+    };
+
     const stepSimulation = (dt: number) => {
       const sim = simRef.current;
 
@@ -493,7 +688,421 @@ export const GameArena: React.FC<GameArenaProps> = ({
         sim.shakeTime = Math.max(0, sim.shakeTime - dt);
       }
 
+      if (sim.stage3BossBannerTimer > 0) {
+        sim.stage3BossBannerTimer = Math.max(0, sim.stage3BossBannerTimer - dt);
+        if (sim.stage3BossBannerTimer === 0 && sim.stage5BossBannerTimer === 0) {
+          setBossBannerVisible(false);
+        }
+      }
+
+      if (sim.stage5BossBannerTimer > 0) {
+        sim.stage5BossBannerTimer = Math.max(0, sim.stage5BossBannerTimer - dt);
+        if (sim.stage5BossBannerTimer === 0 && sim.stage3BossBannerTimer === 0) {
+          setBossBannerVisible(false);
+        }
+      }
+
       if (sim.state !== 'PLAYING') return;
+
+      if (sim.darkWebBoss) {
+        const dw = sim.darkWebBoss;
+        dw.displayHp += (dw.hp - dw.displayHp) * Math.min(1, dt * 8);
+        dw.debris = dw.debris.filter((d) => {
+          d.x += d.vx * dt;
+          d.y += d.vy * dt;
+          d.vy += 320 * dt;
+          d.rot += d.vRot * dt;
+          d.alpha -= d.decay * dt;
+          return d.alpha > 0;
+        });
+
+        if (dw.defeated) {
+          dw.defeatTimer -= dt;
+          if (dw.defeatTimer <= 0) {
+            sim.darkWebBoss = null;
+            setBossActive(false);
+            setBossName('');
+            setBossShieldNodes(null);
+            setBossBannerVisible(false);
+            sim.state = 'LEVEL_COMPLETE';
+            setGameState('LEVEL_COMPLETE');
+            arcadeAudio.playLevelComplete();
+          }
+          return;
+        }
+
+        dw.animTime += dt;
+        if (dw.introTimer > 0) dw.introTimer = Math.max(0, dw.introTimer - dt);
+        if (dw.hitFlash > 0) dw.hitFlash = Math.max(0, dw.hitFlash - dt * 4.5);
+        if (dw.shieldFlash > 0) dw.shieldFlash = Math.max(0, dw.shieldFlash - dt * 4.5);
+        if (dw.glitchBurst > 0) dw.glitchBurst = Math.max(0, dw.glitchBurst - dt * 3.2);
+        if (dw.tentacleStrikeAnim > 0) dw.tentacleStrikeAnim = Math.max(0, dw.tentacleStrikeAnim - dt * 2.2);
+        if (dw.portalFlareAnim > 0) dw.portalFlareAnim = Math.max(0, dw.portalFlareAnim - dt * 1.8);
+        if (dw.screenCorruptionTimer > 0) dw.screenCorruptionTimer = Math.max(0, dw.screenCorruptionTimer - dt);
+        if (dw.hitCooldown > 0) dw.hitCooldown = Math.max(0, dw.hitCooldown - dt);
+
+        const speedMult =
+          dw.phase === 'System Overload' ? 1.55 : dw.phase === 'Corrupted Core' ? 1.25 : 1;
+        dw.x += dw.vx * speedMult * dt;
+        if (dw.x < 175) {
+          dw.x = 175;
+          dw.vx = Math.abs(dw.vx);
+        } else if (dw.x > ARENA_WIDTH - 175) {
+          dw.x = ARENA_WIDTH - 175;
+          dw.vx = -Math.abs(dw.vx);
+        }
+        dw.y =
+          dw.baseY +
+          Math.sin(dw.animTime * (dw.phase === 'System Overload' ? 3.2 : 1.9)) * 6;
+
+        for (const node of dw.nodes) {
+          if (node.hitFlash > 0) node.hitFlash = Math.max(0, node.hitFlash - dt * 4.5);
+          if (node.hitCooldown > 0) node.hitCooldown = Math.max(0, node.hitCooldown - dt);
+          node.x = dw.x + node.offsetX + Math.cos(dw.animTime * 1.5 + node.orbitPhase) * 8;
+          node.y = dw.y + node.offsetY + Math.sin(dw.animTime * 1.9 + node.orbitPhase) * 6;
+        }
+
+        const hasLiveBall = sim.balls.some((b) => !b.attached);
+        if (dw.introTimer <= 0 && hasLiveBall) {
+          dw.attackCooldown -= dt;
+          if (dw.attackCooldown <= 0) {
+            const attackCycle: DarkWebAttackType[] = [
+              'virus_rain',
+              'portal_attack',
+              'tentacle_strike',
+              'screen_corruption',
+            ];
+            const attack = attackCycle[dw.nextAttackIndex % attackCycle.length];
+            dw.nextAttackIndex += 1;
+
+            if (attack === 'virus_rain') {
+              const count =
+                dw.phase === 'System Overload' ? 5 : dw.phase === 'Corrupted Core' ? 4 : 3;
+              for (let i = 0; i < count; i++) {
+                const span = ARENA_WIDTH - 240;
+                const px = 120 + (span * i) / (count - 1);
+                dw.projectiles.push({
+                  x: px,
+                  y: dw.y + 42,
+                  vx: (Math.random() - 0.5) * 28,
+                  vy: dw.phase === 'System Overload' ? 142 : 122,
+                  radius: 9,
+                  age: 0,
+                });
+              }
+              sim.floatingTexts.push({
+                x: dw.x,
+                y: dw.y - 68,
+                text: 'VIRUS RAIN!',
+                color: '#FF1E42',
+                alpha: 1,
+              });
+              arcadeAudio.playDarkWebAttack();
+            } else if (attack === 'portal_attack') {
+              dw.portalFlareAnim = 1;
+              dw.obstacles = [
+                {
+                  x: 185,
+                  y: 298,
+                  width: 82,
+                  height: 18,
+                  remaining: 6.5,
+                  duration: 6.5,
+                  hp: 2,
+                  hitFlash: 0,
+                },
+                {
+                  x: ARENA_WIDTH - 267,
+                  y: 298,
+                  width: 82,
+                  height: 18,
+                  remaining: 6.5,
+                  duration: 6.5,
+                  hp: 2,
+                  hitFlash: 0,
+                },
+              ];
+              sim.floatingTexts.push({
+                x: dw.x,
+                y: dw.y - 68,
+                text: 'PORTAL ATTACK!',
+                color: '#C084FC',
+                alpha: 1,
+              });
+              arcadeAudio.playBossAttack();
+            } else if (attack === 'tentacle_strike') {
+              dw.tentacleStrikeAnim = 1;
+              if (dw.phase === 'Awakening') {
+                const targetX = Math.max(
+                  140,
+                  Math.min(ARENA_WIDTH - 258, sim.paddleX + sim.paddleWidth / 2 - 59)
+                );
+                dw.barriers = [
+                  {
+                    x: targetX,
+                    y: 358,
+                    width: 118,
+                    height: 14,
+                    windup: 0.65,
+                    remaining: 5.5,
+                    duration: 5.5,
+                    hitFlash: 0,
+                  },
+                ];
+              } else {
+                dw.barriers = [
+                  {
+                    x: 155,
+                    y: 358,
+                    width: 118,
+                    height: 14,
+                    windup: 0.65,
+                    remaining: 5.5,
+                    duration: 5.5,
+                    hitFlash: 0,
+                  },
+                  {
+                    x: ARENA_WIDTH - 273,
+                    y: 358,
+                    width: 118,
+                    height: 14,
+                    windup: 0.65,
+                    remaining: 5.5,
+                    duration: 5.5,
+                    hitFlash: 0,
+                  },
+                ];
+              }
+              sim.floatingTexts.push({
+                x: dw.x,
+                y: dw.y - 68,
+                text: 'TENTACLE STRIKE!',
+                color: '#F43F5E',
+                alpha: 1,
+              });
+              arcadeAudio.playDarkWebAttack();
+            } else {
+              dw.screenCorruptionTimer = dw.phase === 'System Overload' ? 4.2 : 3.4;
+              sim.floatingTexts.push({
+                x: dw.x,
+                y: dw.y - 68,
+                text: 'SCREEN CORRUPTION!',
+                color: '#A855F7',
+                alpha: 1,
+              });
+              arcadeAudio.playScreenGlitch();
+            }
+
+            dw.attackCooldown =
+              dw.phase === 'System Overload'
+                ? 2.8
+                : dw.phase === 'Corrupted Core'
+                ? 3.5
+                : 4.2;
+          }
+        }
+
+        dw.obstacles = dw.obstacles.filter((obs) => {
+          obs.remaining -= dt;
+          if (obs.hitFlash > 0) obs.hitFlash = Math.max(0, obs.hitFlash - dt * 5);
+          return obs.remaining > 0 && obs.hp > 0;
+        });
+
+        dw.barriers = dw.barriers.filter((bar) => {
+          if (bar.windup > 0) {
+            bar.windup = Math.max(0, bar.windup - dt);
+          } else {
+            bar.remaining -= dt;
+          }
+          if (bar.hitFlash > 0) bar.hitFlash = Math.max(0, bar.hitFlash - dt * 5);
+          return bar.remaining > 0;
+        });
+
+        const dwPaddleTopY = ARENA_HEIGHT - PADDLE_BOTTOM_MARGIN - PADDLE_HEIGHT;
+        for (let pi = dw.projectiles.length - 1; pi >= 0; pi--) {
+          const proj = dw.projectiles[pi];
+          proj.x += proj.vx * dt;
+          proj.y += proj.vy * dt;
+          proj.age += dt;
+          if (proj.x < proj.radius) {
+            proj.x = proj.radius;
+            proj.vx = Math.abs(proj.vx);
+          } else if (proj.x > ARENA_WIDTH - proj.radius) {
+            proj.x = ARENA_WIDTH - proj.radius;
+            proj.vx = -Math.abs(proj.vx);
+          }
+
+          const hitsPaddle =
+            proj.y + proj.radius >= dwPaddleTopY &&
+            proj.y - proj.radius <= dwPaddleTopY + PADDLE_HEIGHT &&
+            proj.x + proj.radius >= sim.paddleX &&
+            proj.x - proj.radius <= sim.paddleX + sim.paddleWidth;
+
+          if (hitsPaddle) {
+            dw.projectiles.splice(pi, 1);
+            sim.lives -= 1;
+            sim.combo = 0;
+            if (!prefersReducedMotion.current) {
+              sim.shakeTime = 0.24;
+              sim.shakeMagnitude = 6.5;
+            }
+            sim.floatingTexts.push({
+              x: sim.paddleX + sim.paddleWidth / 2,
+              y: dwPaddleTopY - 14,
+              text: 'VIRUS HIT! -1 LIFE',
+              color: '#F43F5E',
+              alpha: 1,
+            });
+            if (sim.lives <= 0) {
+              sim.lives = 0;
+              sim.state = 'GAME_OVER';
+              setGameState('GAME_OVER');
+              arcadeAudio.playGameOver();
+              syncHudFromSim();
+              return;
+            }
+            arcadeAudio.playLifeLost();
+            syncHudFromSim();
+          } else if (proj.y - proj.radius > ARENA_HEIGHT) {
+            dw.projectiles.splice(pi, 1);
+          }
+        }
+      }
+
+      if (sim.boss) {
+        const boss = sim.boss;
+        boss.displayHp += (boss.hp - boss.displayHp) * Math.min(1, dt * 8);
+        boss.debris = boss.debris.filter((d) => {
+          d.x += d.vx * dt;
+          d.y += d.vy * dt;
+          d.vy += 320 * dt;
+          d.rot += d.vRot * dt;
+          d.alpha -= d.decay * dt;
+          return d.alpha > 0;
+        });
+
+        if (boss.defeated) {
+          boss.defeatTimer -= dt;
+          if (boss.defeatTimer <= 0) {
+            sim.boss = null;
+            setBossActive(false);
+            setBossBannerVisible(false);
+            sim.state = 'LEVEL_COMPLETE';
+            setGameState('LEVEL_COMPLETE');
+            arcadeAudio.playLevelComplete();
+          }
+          return;
+        }
+
+        boss.animTime += dt;
+        if (boss.introTimer > 0) {
+          boss.introTimer = Math.max(0, boss.introTimer - dt);
+        }
+        if (boss.hitFlash > 0) {
+          boss.hitFlash = Math.max(0, boss.hitFlash - dt * 4.5);
+        }
+        if (boss.glitchBurst > 0) {
+          boss.glitchBurst = Math.max(0, boss.glitchBurst - dt * 3.5);
+        }
+        if (boss.attackFlash > 0) {
+          boss.attackFlash = Math.max(0, boss.attackFlash - dt * 2.5);
+        }
+        if (boss.hitCooldown > 0) {
+          boss.hitCooldown = Math.max(0, boss.hitCooldown - dt);
+        }
+
+        const corruption = 1 - boss.hp / boss.maxHp;
+        for (const frag of boss.fragments) {
+          frag.angle += frag.speed * (1 + corruption * 0.9) * dt;
+        }
+
+        const speedMult =
+          boss.phase === 'CRITICAL' ? 1.85 : boss.phase === 'ANGRY' ? 1.4 : 1;
+        boss.x += boss.vx * speedMult * dt;
+        if (boss.x < 138) {
+          boss.x = 138;
+          boss.vx = Math.abs(boss.vx);
+        } else if (boss.x > ARENA_WIDTH - 138) {
+          boss.x = ARENA_WIDTH - 138;
+          boss.vx = -Math.abs(boss.vx);
+        }
+        boss.y =
+          boss.baseY +
+          Math.sin(boss.animTime * (boss.phase === 'CRITICAL' ? 4.2 : 2.6)) * 7;
+
+        const hasLiveBall = sim.balls.some((b) => !b.attached);
+        if (boss.introTimer <= 0 && hasLiveBall) {
+          if (boss.attackWindup > 0) {
+            boss.attackWindup -= dt;
+            if (boss.attackWindup <= 0) {
+              const waveWidth =
+                boss.phase === 'CRITICAL' ? 132 : boss.phase === 'ANGRY' ? 120 : 108;
+              const waveSpeed =
+                boss.phase === 'CRITICAL' ? 330 : boss.phase === 'ANGRY' ? 285 : 240;
+              boss.waves.push({
+                x: boss.x,
+                y: boss.y + boss.bodyHeight / 2 + 10,
+                vy: waveSpeed,
+                width: waveWidth,
+                height: 14,
+                phase: boss.phase,
+                age: 0,
+              });
+              boss.attackFlash = 0.45;
+              boss.attackCooldown =
+                boss.phase === 'CRITICAL' ? 2.1 : boss.phase === 'ANGRY' ? 2.7 : 3.4;
+              arcadeAudio.playBossAttack();
+            }
+          } else {
+            boss.attackCooldown -= dt;
+            if (boss.attackCooldown <= 0) {
+              boss.attackWindup = 0.6;
+            }
+          }
+        }
+
+        const wavePaddleTopY = ARENA_HEIGHT - PADDLE_BOTTOM_MARGIN - PADDLE_HEIGHT;
+        for (let wi = boss.waves.length - 1; wi >= 0; wi--) {
+          const wave = boss.waves[wi];
+          wave.y += wave.vy * dt;
+          wave.age += dt;
+
+          const hitsPaddle =
+            wave.y + wave.height / 2 >= wavePaddleTopY &&
+            wave.y - wave.height / 2 <= wavePaddleTopY + PADDLE_HEIGHT &&
+            wave.x + wave.width / 2 >= sim.paddleX &&
+            wave.x - wave.width / 2 <= sim.paddleX + sim.paddleWidth;
+
+          if (hitsPaddle) {
+            boss.waves.splice(wi, 1);
+            sim.lives -= 1;
+            sim.combo = 0;
+            if (!prefersReducedMotion.current) {
+              sim.shakeTime = 0.24;
+              sim.shakeMagnitude = 6.5;
+            }
+            sim.floatingTexts.push({
+              x: sim.paddleX + sim.paddleWidth / 2,
+              y: wavePaddleTopY - 14,
+              text: 'ENERGY WAVE HIT! -1 LIFE',
+              color: '#F43F5E',
+              alpha: 1,
+            });
+            if (sim.lives <= 0) {
+              sim.lives = 0;
+              sim.state = 'GAME_OVER';
+              setGameState('GAME_OVER');
+              arcadeAudio.playGameOver();
+              syncHudFromSim();
+              return;
+            }
+            arcadeAudio.playLifeLost();
+            syncHudFromSim();
+          } else if (wave.y - wave.height / 2 > ARENA_HEIGHT) {
+            boss.waves.splice(wi, 1);
+          }
+        }
+      }
 
       if (sim.balls.some((b) => b.attached)) {
         const aimDir =
@@ -573,11 +1182,12 @@ export const GameArena: React.FC<GameArenaProps> = ({
 
         if (explosionDamagedAny) {
           syncHudFromSim();
-          if (sim.bricks.filter((b) => b.alive).length === 0) {
-            sim.state = 'LEVEL_COMPLETE';
-            setGameState('LEVEL_COMPLETE');
-            arcadeAudio.playLevelComplete();
+          if (triggerStage5DarkWebIfReady()) {
             return;
+          }
+          if (sim.bricks.filter((b) => b.alive).length === 0) {
+            triggerStageClearOrBoss();
+            if (sim.state !== 'PLAYING') return;
           }
         }
       }
@@ -890,17 +1500,432 @@ export const GameArena: React.FC<GameArenaProps> = ({
 
               syncHudFromSim();
 
+              if (triggerStage5DarkWebIfReady()) {
+                break;
+              }
+
               const aliveCount = sim.bricks.filter((b) => b.alive).length;
               if (aliveCount === 0) {
-                sim.state = 'LEVEL_COMPLETE';
-                setGameState('LEVEL_COMPLETE');
-                arcadeAudio.playLevelComplete();
+                triggerStageClearOrBoss();
               }
               break;
             }
           }
 
           if (sim.state !== 'PLAYING') break;
+
+          if (sim.boss && !sim.boss.defeated && sim.boss.introTimer <= 0.35) {
+            const boss = sim.boss;
+            for (const box of getBossHitboxes(boss)) {
+              const closestX = Math.max(box.x, Math.min(ball.x, box.x + box.width));
+              const closestY = Math.max(box.y, Math.min(ball.y, box.y + box.height));
+              const dx = ball.x - closestX;
+              const dy = ball.y - closestY;
+
+              if (dx * dx + dy * dy <= BALL_RADIUS * BALL_RADIUS) {
+                const overlapLeft = ball.x + BALL_RADIUS - box.x;
+                const overlapRight = box.x + box.width - (ball.x - BALL_RADIUS);
+                const overlapTop = ball.y + BALL_RADIUS - box.y;
+                const overlapBottom = box.y + box.height - (ball.y - BALL_RADIUS);
+                const minOverlapX = Math.min(overlapLeft, overlapRight);
+                const minOverlapY = Math.min(overlapTop, overlapBottom);
+
+                if (minOverlapX < minOverlapY) {
+                  ball.vx = -ball.vx;
+                  ball.x =
+                    overlapLeft < overlapRight
+                      ? box.x - BALL_RADIUS - 1
+                      : box.x + box.width + BALL_RADIUS + 1;
+                } else {
+                  ball.vy = -ball.vy;
+                  ball.y =
+                    overlapTop < overlapBottom
+                      ? box.y - BALL_RADIUS - 1
+                      : box.y + box.height + BALL_RADIUS + 1;
+                }
+
+                const minVy = ball.speed * 0.28;
+                if (Math.abs(ball.vy) < minVy) {
+                  ball.vy = (ball.vy >= 0 ? 1 : -1) * minVy;
+                  const norm = Math.hypot(ball.vx, ball.vy);
+                  ball.vx = (ball.vx / norm) * ball.speed;
+                  ball.vy = (ball.vy / norm) * ball.speed;
+                }
+
+                if (boss.hitCooldown <= 0) {
+                  boss.hp = Math.max(0, boss.hp - 1);
+                  boss.hitFlash = 1;
+                  boss.glitchBurst = 1;
+                  boss.hitCooldown = 0.08;
+                  sim.score += 25;
+                  sim.combo += 1;
+
+                  const sparkCount = prefersReducedMotion.current ? 4 : 12;
+                  for (let pi = 0; pi < sparkCount; pi++) {
+                    const ang = (Math.PI * 2 * pi) / sparkCount + Math.random() * 0.4;
+                    const spd = 80 + Math.random() * 170;
+                    sim.particles.push({
+                      x: closestX,
+                      y: closestY,
+                      vx: Math.cos(ang) * spd,
+                      vy: Math.sin(ang) * spd,
+                      radius: 2.2,
+                      color: pi % 2 === 0 ? '#22D3EE' : '#F43F5E',
+                      alpha: 1,
+                      decay: 2.1,
+                    });
+                  }
+
+                  sim.floatingTexts.push({
+                    x: closestX,
+                    y: closestY - 10,
+                    text: '+25',
+                    color: '#22D3EE',
+                    alpha: 1,
+                  });
+
+                  const nextPhase = getBossPhaseForHp(boss.hp, boss.maxHp);
+                  if (boss.hp > 0 && nextPhase !== boss.phase) {
+                    boss.phase = nextPhase;
+                    sim.floatingTexts.push({
+                      x: boss.x,
+                      y: boss.y - boss.bodyHeight / 2 - 48,
+                      text: `${nextPhase} PHASE!`,
+                      color: nextPhase === 'CRITICAL' ? '#F43F5E' : '#F97316',
+                      alpha: 1,
+                    });
+                    arcadeAudio.playBossPhaseChange();
+                  }
+
+                  if (boss.hp <= 0) {
+                    boss.defeated = true;
+                    boss.defeatTimer = 1.65;
+                    boss.waves = [];
+                    boss.debris = spawnBossDefeatDebris(
+                      boss,
+                      prefersReducedMotion.current
+                    );
+                    sim.score += 300;
+                    sim.bugsDestroyed += 1;
+                    sim.floatingTexts.push({
+                      x: boss.x,
+                      y: boss.y,
+                      text: 'MEGA GLITCH DEFEATED! +300',
+                      color: '#22D3EE',
+                      alpha: 1,
+                    });
+                    if (!prefersReducedMotion.current) {
+                      sim.shakeTime = 0.35;
+                      sim.shakeMagnitude = 7;
+                    }
+                    arcadeAudio.playBossDefeat();
+                  } else {
+                    if (!prefersReducedMotion.current) {
+                      sim.shakeTime = Math.max(sim.shakeTime, 0.08);
+                      sim.shakeMagnitude = Math.max(sim.shakeMagnitude, 3.2);
+                    }
+                    arcadeAudio.playBossHit();
+                  }
+
+                  syncHudFromSim();
+                }
+                break;
+              }
+            }
+          }
+
+          if (sim.darkWebBoss && !sim.darkWebBoss.defeated && sim.darkWebBoss.introTimer <= 0.35) {
+            const dw = sim.darkWebBoss;
+
+            for (const node of dw.nodes) {
+              if (node.hp <= 0) continue;
+              const dx = ball.x - node.x;
+              const dy = ball.y - node.y;
+              const minDist = BALL_RADIUS + node.radius;
+              const distSq = dx * dx + dy * dy;
+              if (distSq <= minDist * minDist) {
+                const dist = Math.max(0.001, Math.hypot(dx, dy));
+                const nx = dx / dist;
+                const ny = dy / dist;
+                const dot = ball.vx * nx + ball.vy * ny;
+                if (dot < 0) {
+                  ball.vx -= 2 * dot * nx;
+                  ball.vy -= 2 * dot * ny;
+                } else {
+                  ball.vy = -ball.vy;
+                }
+                ball.x = node.x + nx * (minDist + 1);
+                ball.y = node.y + ny * (minDist + 1);
+
+                const minVy = ball.speed * 0.25;
+                if (Math.abs(ball.vy) < minVy) {
+                  ball.vy = (ball.vy >= 0 ? 1 : -1) * minVy;
+                  const norm = Math.hypot(ball.vx, ball.vy);
+                  ball.vx = (ball.vx / norm) * ball.speed;
+                  ball.vy = (ball.vy / norm) * ball.speed;
+                }
+
+                if (node.hitCooldown <= 0) {
+                  node.hp -= 1;
+                  node.hitFlash = 1;
+                  node.hitCooldown = 0.08;
+                  sim.score += 50;
+                  sim.combo += 1;
+
+                  const sparkCount = prefersReducedMotion.current ? 4 : 12;
+                  for (let pi = 0; pi < sparkCount; pi++) {
+                    const ang = (Math.PI * 2 * pi) / sparkCount + Math.random() * 0.4;
+                    const spd = 75 + Math.random() * 160;
+                    sim.particles.push({
+                      x: node.x,
+                      y: node.y,
+                      vx: Math.cos(ang) * spd,
+                      vy: Math.sin(ang) * spd,
+                      radius: 2.4,
+                      color: pi % 2 === 0 ? '#C084FC' : '#F43F5E',
+                      alpha: 1,
+                      decay: 2,
+                    });
+                  }
+
+                  if (node.hp <= 0) {
+                    arcadeAudio.playNodeDestroy();
+                    if (!getDarkWebShieldActive(dw)) {
+                      dw.glitchBurst = 1;
+                      sim.floatingTexts.push({
+                        x: dw.x,
+                        y: dw.y - 74,
+                        text: 'SHIELD DOWN! CORE VULNERABLE!',
+                        color: '#22D3EE',
+                        alpha: 1,
+                      });
+                    } else {
+                      sim.floatingTexts.push({
+                        x: node.x,
+                        y: node.y - 12,
+                        text: 'NODE DESTROYED! +50',
+                        color: '#C084FC',
+                        alpha: 1,
+                      });
+                    }
+                  } else {
+                    arcadeAudio.playBossHit();
+                    sim.floatingTexts.push({
+                      x: node.x,
+                      y: node.y - 12,
+                      text: 'NODE HIT! +50',
+                      color: '#F43F5E',
+                      alpha: 1,
+                    });
+                  }
+
+                  if (!prefersReducedMotion.current) {
+                    sim.shakeTime = Math.max(sim.shakeTime, 0.09);
+                    sim.shakeMagnitude = Math.max(sim.shakeMagnitude, 3.5);
+                  }
+                  syncHudFromSim();
+                }
+                break;
+              }
+            }
+
+            for (const obs of dw.obstacles) {
+              if (obs.hp <= 0) continue;
+              const closestX = Math.max(obs.x, Math.min(ball.x, obs.x + obs.width));
+              const closestY = Math.max(obs.y, Math.min(ball.y, obs.y + obs.height));
+              const dx = ball.x - closestX;
+              const dy = ball.y - closestY;
+              if (dx * dx + dy * dy <= BALL_RADIUS * BALL_RADIUS) {
+                const overlapLeft = ball.x + BALL_RADIUS - obs.x;
+                const overlapRight = obs.x + obs.width - (ball.x - BALL_RADIUS);
+                const overlapTop = ball.y + BALL_RADIUS - obs.y;
+                const overlapBottom = obs.y + obs.height - (ball.y - BALL_RADIUS);
+                if (Math.min(overlapLeft, overlapRight) < Math.min(overlapTop, overlapBottom)) {
+                  ball.vx = -ball.vx;
+                  ball.x =
+                    overlapLeft < overlapRight
+                      ? obs.x - BALL_RADIUS - 1
+                      : obs.x + obs.width + BALL_RADIUS + 1;
+                } else {
+                  ball.vy = -ball.vy;
+                  ball.y =
+                    overlapTop < overlapBottom
+                      ? obs.y - BALL_RADIUS - 1
+                      : obs.y + obs.height + BALL_RADIUS + 1;
+                }
+                obs.hitFlash = 1;
+                obs.hp -= 1;
+                if (obs.hp <= 0) {
+                  sim.score += 20;
+                  arcadeAudio.playBrickDestroy(sim.combo);
+                  syncHudFromSim();
+                } else {
+                  arcadeAudio.playWallHit();
+                }
+                break;
+              }
+            }
+
+            for (const bar of dw.barriers) {
+              if (bar.windup > 0) continue;
+              const closestX = Math.max(bar.x, Math.min(ball.x, bar.x + bar.width));
+              const closestY = Math.max(bar.y, Math.min(ball.y, bar.y + bar.height));
+              const dx = ball.x - closestX;
+              const dy = ball.y - closestY;
+              if (dx * dx + dy * dy <= BALL_RADIUS * BALL_RADIUS) {
+                const overlapLeft = ball.x + BALL_RADIUS - bar.x;
+                const overlapRight = bar.x + bar.width - (ball.x - BALL_RADIUS);
+                const overlapTop = ball.y + BALL_RADIUS - bar.y;
+                const overlapBottom = bar.y + bar.height - (ball.y - BALL_RADIUS);
+                if (Math.min(overlapLeft, overlapRight) < Math.min(overlapTop, overlapBottom)) {
+                  ball.vx = -ball.vx;
+                  ball.x =
+                    overlapLeft < overlapRight
+                      ? bar.x - BALL_RADIUS - 1
+                      : bar.x + bar.width + BALL_RADIUS + 1;
+                } else {
+                  ball.vy = -ball.vy;
+                  ball.y =
+                    overlapTop < overlapBottom
+                      ? bar.y - BALL_RADIUS - 1
+                      : bar.y + bar.height + BALL_RADIUS + 1;
+                }
+                bar.hitFlash = 1;
+                arcadeAudio.playWallHit();
+                break;
+              }
+            }
+
+            const coreBox = getDarkWebCoreBox(dw);
+            const closestX = Math.max(coreBox.x, Math.min(ball.x, coreBox.x + coreBox.width));
+            const closestY = Math.max(coreBox.y, Math.min(ball.y, coreBox.y + coreBox.height));
+            const dx = ball.x - closestX;
+            const dy = ball.y - closestY;
+
+            if (dx * dx + dy * dy <= BALL_RADIUS * BALL_RADIUS) {
+              const overlapLeft = ball.x + BALL_RADIUS - coreBox.x;
+              const overlapRight = coreBox.x + coreBox.width - (ball.x - BALL_RADIUS);
+              const overlapTop = ball.y + BALL_RADIUS - coreBox.y;
+              const overlapBottom = coreBox.y + coreBox.height - (ball.y - BALL_RADIUS);
+              const minOverlapX = Math.min(overlapLeft, overlapRight);
+              const minOverlapY = Math.min(overlapTop, overlapBottom);
+
+              if (minOverlapX < minOverlapY) {
+                ball.vx = -ball.vx;
+                ball.x =
+                  overlapLeft < overlapRight
+                    ? coreBox.x - BALL_RADIUS - 1
+                    : coreBox.x + coreBox.width + BALL_RADIUS + 1;
+              } else {
+                ball.vy = -ball.vy;
+                ball.y =
+                  overlapTop < overlapBottom
+                    ? coreBox.y - BALL_RADIUS - 1
+                    : coreBox.y + coreBox.height + BALL_RADIUS + 1;
+              }
+
+              const minVy = ball.speed * 0.28;
+              if (Math.abs(ball.vy) < minVy) {
+                ball.vy = (ball.vy >= 0 ? 1 : -1) * minVy;
+                const norm = Math.hypot(ball.vx, ball.vy);
+                ball.vx = (ball.vx / norm) * ball.speed;
+                ball.vy = (ball.vy / norm) * ball.speed;
+              }
+
+              if (dw.hitCooldown <= 0) {
+                dw.hitCooldown = 0.09;
+                if (getDarkWebShieldActive(dw)) {
+                  dw.shieldFlash = 1;
+                  arcadeAudio.playShieldDeflect();
+                  sim.floatingTexts.push({
+                    x: closestX,
+                    y: closestY - 12,
+                    text: 'SHIELDED! DESTROY NODES',
+                    color: '#C084FC',
+                    alpha: 1,
+                  });
+                } else {
+                  dw.hp = Math.max(0, dw.hp - DARK_WEB_CORE_DAMAGE);
+                  dw.hitFlash = 1;
+                  dw.glitchBurst = 1;
+                  sim.score += 50;
+                  sim.combo += 1;
+
+                  const sparkCount = prefersReducedMotion.current ? 4 : 14;
+                  for (let pi = 0; pi < sparkCount; pi++) {
+                    const ang = (Math.PI * 2 * pi) / sparkCount + Math.random() * 0.4;
+                    const spd = 90 + Math.random() * 190;
+                    sim.particles.push({
+                      x: closestX,
+                      y: closestY,
+                      vx: Math.cos(ang) * spd,
+                      vy: Math.sin(ang) * spd,
+                      radius: 2.5,
+                      color: pi % 2 === 0 ? '#FF1E42' : '#A855F7',
+                      alpha: 1,
+                      decay: 2,
+                    });
+                  }
+
+                  sim.floatingTexts.push({
+                    x: closestX,
+                    y: closestY - 10,
+                    text: `-${DARK_WEB_CORE_DAMAGE} HP`,
+                    color: '#FF1E42',
+                    alpha: 1,
+                  });
+
+                  const nextPhase = getDarkWebPhase(dw.hp, dw.maxHp);
+                  if (dw.hp > 0 && nextPhase !== dw.phase) {
+                    dw.phase = nextPhase;
+                    sim.floatingTexts.push({
+                      x: dw.x,
+                      y: dw.y - dw.bodyHeight / 2 - 48,
+                      text: `${nextPhase.toUpperCase()}!`,
+                      color: nextPhase === 'System Overload' ? '#FF1E42' : '#F97316',
+                      alpha: 1,
+                    });
+                    arcadeAudio.playBossPhaseChange();
+                  }
+
+                  if (dw.hp <= 0) {
+                    dw.defeated = true;
+                    dw.defeatTimer = 1.85;
+                    dw.projectiles = [];
+                    dw.obstacles = [];
+                    dw.barriers = [];
+                    dw.screenCorruptionTimer = 0;
+                    dw.debris = spawnDarkWebDefeatDebris(
+                      dw,
+                      prefersReducedMotion.current
+                    );
+                    sim.score += 1000;
+                    sim.bugsDestroyed += 1;
+                    sim.floatingTexts.push({
+                      x: dw.x,
+                      y: dw.y,
+                      text: 'DARK WEB DEFEATED! +1000',
+                      color: '#FACC15',
+                      alpha: 1,
+                    });
+                    if (!prefersReducedMotion.current) {
+                      sim.shakeTime = 0.45;
+                      sim.shakeMagnitude = 8;
+                    }
+                    arcadeAudio.playBossDefeat();
+                  } else {
+                    if (!prefersReducedMotion.current) {
+                      sim.shakeTime = Math.max(sim.shakeTime, 0.1);
+                      sim.shakeMagnitude = Math.max(sim.shakeMagnitude, 4);
+                    }
+                    arcadeAudio.playBossHit();
+                  }
+
+                  syncHudFromSim();
+                }
+              }
+            }
+          }
 
           if (ball.y - BALL_RADIUS > ARENA_HEIGHT) {
             sim.balls.splice(bi, 1);
@@ -919,6 +1944,14 @@ export const GameArena: React.FC<GameArenaProps> = ({
                 setGameState('GAME_OVER');
                 arcadeAudio.playGameOver();
               } else {
+                if (sim.boss) {
+                  sim.boss.waves = [];
+                  sim.boss.attackWindup = 0;
+                }
+                if (sim.darkWebBoss) {
+                  sim.darkWebBoss.projectiles = [];
+                  sim.darkWebBoss.barriers = [];
+                }
                 const respawnPaddleTopY = ARENA_HEIGHT - PADDLE_BOTTOM_MARGIN - PADDLE_HEIGHT;
                 sim.aimAngle = 0;
                 sim.heartLostAiming = true;
@@ -1120,6 +2153,20 @@ export const GameArena: React.FC<GameArenaProps> = ({
         ctx.arc(tb.toX, tb.toY, BALL_RADIUS + (1 - tb.alpha) * 18, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
+      }
+
+      if (sim.boss) {
+        drawMegaGlitchBoss(ctx, sim.boss, ARENA_WIDTH, prefersReducedMotion.current);
+      }
+
+      if (sim.darkWebBoss) {
+        drawDarkWebBoss(
+          ctx,
+          sim.darkWebBoss,
+          ARENA_WIDTH,
+          ARENA_HEIGHT,
+          prefersReducedMotion.current
+        );
       }
 
       for (const p of sim.particles) {
@@ -1324,9 +2371,10 @@ export const GameArena: React.FC<GameArenaProps> = ({
         <div>
           <p className="text-sm font-medium text-cyan-400">
             {currentDiffCfg.label} Mode · Stage {level} of {LEVEL_DEFINITIONS.length}+
+            {bossActive ? ` · Boss: ${bossName}` : ''}
           </p>
           <h1 className="mt-1 text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
-            {currentLevelCfg.title}
+            {bossActive ? bossName : currentLevelCfg.title}
           </h1>
         </div>
         <button
@@ -1362,7 +2410,7 @@ export const GameArena: React.FC<GameArenaProps> = ({
             <div>
               <span className="block text-xs text-slate-400">Lives</span>
               <div className="mt-0.5 flex items-center gap-1.5">
-                {Array.from({ length: INITIAL_LIVES }).map((_, idx) => (
+                {Array.from({ length: Math.max(maxLives, lives) }).map((_, idx) => (
                   <Heart
                     key={idx}
                     className={`h-4 w-4 transition-colors ${
@@ -1373,7 +2421,7 @@ export const GameArena: React.FC<GameArenaProps> = ({
                   />
                 ))}
                 <span className="ml-1 font-mono text-sm font-semibold text-slate-200 tabular-nums">
-                  {lives}/{INITIAL_LIVES}
+                  {lives}/{Math.max(maxLives, lives)}
                 </span>
               </div>
             </div>
@@ -1471,6 +2519,67 @@ export const GameArena: React.FC<GameArenaProps> = ({
           </div>
         </div>
 
+        {bossActive && (
+          <div className="border-b border-slate-800 bg-[#090F1D] px-4 py-2.5 sm:px-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-display font-bold tracking-wide text-white">
+                  {bossName}
+                </span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span
+                  className={`font-mono font-semibold ${
+                    bossTone === 'rose'
+                      ? 'text-rose-400'
+                      : bossTone === 'orange'
+                      ? 'text-orange-400'
+                      : bossTone === 'purple'
+                      ? 'text-purple-400'
+                      : 'text-cyan-400'
+                  }`}
+                >
+                  {bossPhaseLabel}
+                </span>
+                {bossShieldNodes !== null && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        bossShieldNodes > 0 ? 'text-purple-300' : 'text-cyan-300'
+                      }`}
+                    >
+                      {bossShieldNodes > 0
+                        ? `SHIELDED · ${bossShieldNodes}/4 NODES`
+                        : 'CORE VULNERABLE'}
+                    </span>
+                  </>
+                )}
+              </div>
+              <span className="font-mono font-bold text-slate-100 tabular-nums">
+                HP {bossHp} / {bossMaxHp}
+              </span>
+            </div>
+            <div className="mt-1.5 h-3 w-full overflow-hidden rounded-md bg-slate-900 ring-1 ring-slate-800">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  bossShieldNodes && bossShieldNodes > 0
+                    ? 'bg-purple-600'
+                    : bossTone === 'rose'
+                    ? 'bg-rose-500'
+                    : bossTone === 'orange'
+                    ? 'bg-orange-500'
+                    : bossTone === 'purple'
+                    ? 'bg-purple-500'
+                    : 'bg-cyan-400'
+                }`}
+                style={{
+                  width: `${Math.max(0, Math.min(100, (bossHp / Math.max(1, bossMaxHp)) * 100))}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         <div className="relative w-full bg-[#060A13]">
           <canvas
             ref={canvasRef}
@@ -1504,6 +2613,16 @@ export const GameArena: React.FC<GameArenaProps> = ({
             style={{ touchAction: 'none' }}
             className="block aspect-[5/3] w-full cursor-crosshair select-none"
           />
+
+          {gameState === 'PLAYING' && bossBannerVisible && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-28 flex justify-center px-3">
+              <div className="rounded-lg border border-purple-500/50 bg-slate-950/92 px-5 py-2.5 text-center text-xs font-bold text-cyan-200 backdrop-blur-sm">
+                {bossName === 'DARK WEB – THE CORRUPTED CORE'
+                  ? 'DARK WEB – THE CORRUPTED CORE Awakens! Destroy all 4 Security Nodes to shatter its shield!'
+                  : 'Secret Phase Unlocked — Defeat MEGA GLITCH and dodge its red energy waves!'}
+              </div>
+            </div>
+          )}
 
           {gameState === 'PLAYING' && heartLostAiming && ballWaitingLaunch && (
             <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center px-3">
@@ -1610,7 +2729,11 @@ export const GameArena: React.FC<GameArenaProps> = ({
             <div className="absolute inset-0 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
               <div className="w-full max-w-md rounded-2xl border border-cyan-500/30 bg-[#0D1424] p-6 text-center shadow-2xl sm:p-8">
                 <p className="text-xs font-semibold text-emerald-400">
-                  Stage Cleared · Zero Remaining Bugs
+                  {level === 5
+                    ? 'Stage 5 + DARK WEB – THE CORRUPTED CORE Cleared'
+                    : level === 3
+                    ? 'Stage 3 + Secret Boss MEGA GLITCH Cleared'
+                    : 'Stage Cleared · Zero Remaining Bugs'}
                 </p>
                 <h2 className="mt-1 text-2xl font-bold text-white sm:text-3xl">
                   Level {level} Complete

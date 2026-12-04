@@ -125,6 +125,54 @@ class ArcadeAudio {
       this.playTone(n, 0.22, 'sawtooth', 0.1, undefined, idx * 0.12);
     });
   }
+
+  playBossSpawn() {
+    this.playTone(130, 0.28, 'sawtooth', 0.15, 72, 0);
+    this.playTone(196, 0.22, 'square', 0.1, 392, 0.14);
+    this.playTone(293.66, 0.26, 'sawtooth', 0.12, 587.33, 0.28);
+  }
+
+  playBossHit() {
+    this.playTone(540, 0.08, 'square', 0.13, 190, 0);
+    this.playTone(220, 0.09, 'sawtooth', 0.12, 110, 0.02);
+  }
+
+  playBossAttack() {
+    this.playTone(620, 0.18, 'sawtooth', 0.12, 160, 0);
+    this.playTone(310, 0.2, 'square', 0.08, 95, 0.04);
+  }
+
+  playBossPhaseChange() {
+    this.playTone(240, 0.14, 'square', 0.12, 480, 0);
+    this.playTone(480, 0.18, 'sawtooth', 0.13, 720, 0.1);
+  }
+
+  playBossDefeat() {
+    const shatter = [587.33, 440, 659.25, 392, 783.99, 1046.5];
+    shatter.forEach((n, idx) => {
+      this.playTone(n, 0.18, idx % 2 === 0 ? 'square' : 'triangle', 0.14, n * 1.15, idx * 0.09);
+    });
+  }
+
+  playShieldDeflect() {
+    this.playTone(760, 0.08, 'sine', 0.11, 520, 0);
+    this.playTone(380, 0.06, 'triangle', 0.08, 280, 0.02);
+  }
+
+  playNodeDestroy() {
+    this.playTone(420, 0.1, 'square', 0.13, 840, 0);
+    this.playTone(620, 0.16, 'triangle', 0.14, 1080, 0.06);
+  }
+
+  playDarkWebAttack() {
+    this.playTone(260, 0.2, 'sawtooth', 0.12, 90, 0);
+    this.playTone(140, 0.24, 'square', 0.09, 65, 0.05);
+  }
+
+  playScreenGlitch() {
+    this.playTone(190, 0.09, 'sawtooth', 0.1, 740, 0);
+    this.playTone(680, 0.11, 'square', 0.08, 130, 0.06);
+  }
 }
 
 export const arcadeAudio = new ArcadeAudio();
